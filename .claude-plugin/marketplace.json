@@ -1,0 +1,16 @@
+{
+  "name": "harshtandiya",
+  "owner": {
+    "name": "Harsh Tandiya"
+  },
+  "metadata": {
+    "description": "Agent skills for building Frappe apps and the interfaces on top of them."
+  },
+  "plugins": [
+    {
+      "name": "frappe",
+      "source": "./frappe",
+      "description": "Skills for building, testing and reviewing Frappe Framework apps: isolated Pilot bench clones, PR review and CI-fix workflows."
+    }
+  ]
+}

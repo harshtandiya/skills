@@ -1,0 +1,9 @@
+{
+  "name": "frappe",
+  "version": "0.1.0",
+  "description": "Skills for building, testing and reviewing Frappe Framework apps: isolated Pilot bench clones, PR review and CI-fix workflows.",
+  "author": { "name": "Harsh Tandiya" },
+  "repository": "https://github.com/harshtandiya/skills",
+  "license": "MIT",
+  "keywords": ["frappe", "pilot", "bench", "testing", "playwright"]
+}
