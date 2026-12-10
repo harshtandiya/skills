@@ -58,7 +58,7 @@ Run `pilot ls` to see available benches:
   echo "golden age: $(( ($(date +%s) - $(cat ~/pilot/benches/buzz_golden/.last-refreshed 2>/dev/null || echo 0)) / 3600 ))h"
   ```
 - **Fallback (no golden bench):** Clone from `buzz_pilot` + `buzz.localhost`, passing `--branch current --app-branches <target_app>=<branch>`.
-  - **Do NOT use plain `--branch default` when `frappe/.git` is a shallow clone** — Pilot's `git fetch` will unshallow Frappe history (~100s + ~900 MB).
+  - **Only `--branch current` is safe for a shallow `frappe`.** `--branch default`, `--branch <name>` and `--app-branches frappe=<name>` all run `git fetch origin +refs/heads/<branch>:...` with no `--depth` (`pilot/core/bench/cloning/branches.py`), which unshallows Frappe (~100s + ~900 MB). Override only the app you work on, e.g. `--app-branches buzz=<branch>`.
 
 Pick a short, descriptive clone name `<name>` (e.g., `pr-801`, `feat-checkin`, `ci-payments`). Its site will be `<name>.localhost`.
 
