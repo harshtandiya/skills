@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# pilot-clone-prune
+# Drop clone benches whose PR branches are all merged, with nothing uncommitted,
+# unpushed or stashed. Never touches buzz_pilot or buzz_golden.
+
+NODE_BIN="$(ls -d "$HOME"/.nvm/versions/node/v24.* | sort -V | tail -1)/bin"
+export PATH="$NODE_BIN:$HOME/pilot/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+DRY_RUN=0
+[[ "${1:-}" == "--dry-run" ]] && DRY_RUN=1
+PROTECTED="buzz_pilot buzz_golden"
+GENERATED=(':!dashboard/components.d.ts' ':!dashboard/yarn.lock')
+
+log() { printf '[pilot-clone-prune] %s\n' "$*"; }
+
+# Prints a reason and returns 1 when the bench must be kept.
+is_disposable() {
+  local bench_dir="$1" app_dir branch repo merged open saw_pr=0
+  for app_dir in "$bench_dir"/apps/*; do
+    [[ -d "$app_dir/.git" ]] || continue  # symlinked worktree apps belong to pilot-worktree-prune
+    if [[ -n "$(git -C "$app_dir" status --porcelain -- . "${GENERATED[@]}")" ]]; then
+      echo "uncommitted changes in $(basename "$app_dir")"; return 1
+    fi
+    if [[ -n "$(git -C "$app_dir" log --all --not --remotes --oneline -1)$(git -C "$app_dir" stash list)" ]]; then
+      echo "unpushed commits or stash in $(basename "$app_dir")"; return 1
+    fi
+    branch="$(git -C "$app_dir" rev-parse --abbrev-ref HEAD)"
+    case "$branch" in develop|main|master|version-*|HEAD) continue ;; esac
+    repo="$(git -C "$app_dir" remote get-url origin | sed -E 's#(git@github.com:|https://github.com/)##; s#\.git$##')"
+    merged="$(gh pr list --repo "$repo" --head "$branch" --state merged --json number --jq length)"
+    open="$(gh pr list --repo "$repo" --head "$branch" --state open --json number --jq length)"
+    if [[ "$merged" -eq 0 || "$open" -ne 0 ]]; then
+      echo "$(basename "$app_dir") branch $branch has no merged PR or still has an open one"; return 1
+    fi
+    saw_pr=1
+  done
+  [[ "$saw_pr" -eq 1 ]] || { echo "no PR branch checked out"; return 1; }
+}
+
+cd /  # teardown reads a pilot-bench record from the cwd's git dir
+for bench_dir in "$HOME"/pilot/benches/*/; do
+  name="$(basename "$bench_dir")"
+  [[ " $PROTECTED " == *" $name "* || ! -f "$bench_dir/bench.toml" ]] && continue
+  if reason="$(is_disposable "$bench_dir")"; then
+    if [[ "$DRY_RUN" -eq 1 ]]; then log "[dry-run] would drop $name"; continue; fi
+    log "dropping $name"
+    pilot-worktree-teardown --bench "$name" --no-prune
+  else
+    log "keeping $name: $reason"
+  fi
+done

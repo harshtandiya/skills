@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# pilot-golden-refresh
+# Fast-forward every app in the golden bench to its upstream tip, keep repos shallow,
+# rebuild and migrate only when something changed, then stop the bench.
+
+NODE_BIN="$(ls -d "$HOME"/.nvm/versions/node/v24.* | sort -V | tail -1)/bin"
+export PATH="$NODE_BIN:$HOME/pilot/bin:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+BENCH="${PILOT_GOLDEN_BENCH:-buzz_golden}"
+SITE="${PILOT_GOLDEN_SITE:-golden.localhost}"
+DIR="$HOME/pilot/benches/$BENCH"
+LOCK="$DIR/.refresh.lock"
+GENERATED=(dashboard/components.d.ts dashboard/yarn.lock)
+
+log() { printf '[pilot-golden-refresh] %s\n' "$*"; }
+
+mkdir "$LOCK" 2>/dev/null || { log "another refresh is running ($LOCK)"; exit 1; }
+trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+
+update_app() {
+  local app_dir="$1" branch before
+  branch="$(git -C "$app_dir" symbolic-ref --short HEAD)"
+  before="$(git -C "$app_dir" rev-parse HEAD)"
+  git -C "$app_dir" checkout -q -- "${GENERATED[@]}" 2>/dev/null || true
+  if [[ -n "$(git -C "$app_dir" status --porcelain --untracked-files=no)" ]]; then
+    log "STOP: $(basename "$app_dir") has local changes"; git -C "$app_dir" status --short; exit 1
+  fi
+  git -C "$app_dir" fetch -q --depth=1 --no-tags origin "$branch"
+  git -C "$app_dir" reset -q --hard FETCH_HEAD
+  [[ "$before" != "$(git -C "$app_dir" rev-parse HEAD)" ]]
+}
+
+shrink_app() {
+  local app_dir="$1" branch
+  branch="$(git -C "$app_dir" symbolic-ref --short HEAD)"
+  git -C "$app_dir" for-each-ref --format='delete %(refname)' refs/remotes refs/tags \
+    | grep -v " refs/remotes/origin/$branch$" \
+    | git -C "$app_dir" update-ref --no-deref --stdin
+  git -C "$app_dir" reflog expire --expire=now --all
+  git -C "$app_dir" gc -q --prune=now
+}
+
+wait_for_http() {
+  local port
+  port="$(python3 -c "import tomllib; print(tomllib.load(open('$DIR/bench.toml','rb'))['bench']['http_port'])")"
+  for _ in $(seq 1 60); do
+    curl -sf -o /dev/null -H "Host: $SITE" "http://127.0.0.1:$port/" && return 0
+    sleep 1
+  done
+  log "bench did not answer on :$port"; return 1
+}
+
+CHANGED=0
+for app_dir in "$DIR"/apps/*; do
+  [[ -e "$app_dir/.git" ]] || continue
+  if update_app "$app_dir"; then
+    CHANGED=1; log "$(basename "$app_dir") -> $(git -C "$app_dir" log -1 --format='%h %cs')"
+  fi
+  shrink_app "$app_dir"
+done
+
+if [[ "$CHANGED" -eq 0 && "${1:-}" != "--force" ]]; then
+  log "already up to date"; date +%s > "$DIR/.last-refreshed"; exit 0
+fi
+
+pilot -b "$BENCH" setup requirements
+pilot -b "$BENCH" build
+for app_dir in "$DIR"/apps/*; do git -C "$app_dir" checkout -q -- "${GENERATED[@]}" 2>/dev/null || true; done
+
+pilot -b "$BENCH" start >"$DIR/.refresh-start.log" 2>&1 &
+trap 'pilot -b "$BENCH" stop >/dev/null 2>&1 || true; pkill -f "/pilot/benches/$BENCH/" 2>/dev/null || true; rmdir "$LOCK" 2>/dev/null || true' EXIT
+wait_for_http
+pilot -b "$BENCH" frappe --site "$SITE" migrate
+date +%s > "$DIR/.last-refreshed"
+log "done"

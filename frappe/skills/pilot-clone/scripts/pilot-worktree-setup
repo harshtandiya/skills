@@ -1,0 +1,413 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# pilot-worktree-setup
+# Bind a Frappe app git worktree to a fresh APFS CoW Pilot bench cloned from buzz_golden.
+# Designed for T3 Code (runOnWorktreeCreate) and Claude Code (WorktreeCreate) hooks, or direct CLI use.
+
+NODE_BIN="$(ls -d "$HOME"/.nvm/versions/node/v24.* | sort -V | tail -1)/bin"
+export PATH="$NODE_BIN:$HOME/pilot/bin:$HOME/.local/bin:$PATH"
+
+SOURCE_BENCH="${PILOT_GOLDEN_BENCH:-buzz_golden}"
+SOURCE_SITE="${PILOT_GOLDEN_SITE:-golden.localhost}"
+WT_PATH=""
+CLONE_NAME=""
+START_BENCH=1
+FORCE_BUILD=0
+SKIP_BUILD=0
+
+usage() {
+  cat <<'EOF'
+Usage: pilot-worktree-setup [options]
+
+Options:
+  --worktree <path>      Path to app git worktree (default: current directory)
+  --name <bench_name>    Explicit Pilot bench name (default: derived from worktree dir/branch)
+  --source-bench <name>  Golden source bench (default: buzz_golden)
+  --source-site <name>   Golden source site (default: golden.localhost)
+  --no-start             Do not start bench processes or run migrate
+  --force-build          Always rebuild app frontend/assets even if unchanged vs golden
+  --skip-build           Skip frontend/asset rebuild
+  -h, --help             Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --worktree) WT_PATH="$2"; shift 2 ;;
+    --name) CLONE_NAME="$2"; shift 2 ;;
+    --source-bench) SOURCE_BENCH="$2"; shift 2 ;;
+    --source-site) SOURCE_SITE="$2"; shift 2 ;;
+    --no-start) START_BENCH=0; shift ;;
+    --force-build) FORCE_BUILD=1; shift ;;
+    --skip-build) SKIP_BUILD=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+now_ms() {
+  python3 -c 'import time; print(int(time.monotonic() * 1000))'
+}
+
+log_step() {
+  local label="$1"
+  local start_ms="$2"
+  local end_ms
+  end_ms="$(now_ms)"
+  local elapsed
+  elapsed="$(python3 -c "print(f'{($end_ms - $start_ms) / 1000:.2f}s')")"
+  printf '[pilot-worktree-setup] %-34s %s\n' "$label" "$elapsed"
+}
+
+TOTAL_START="$(now_ms)"
+
+if [[ -z "$WT_PATH" ]]; then
+  WT_PATH="$(pwd)"
+fi
+WT_PATH="$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' "$WT_PATH")"
+
+if [[ ! -d "$WT_PATH" ]]; then
+  echo "Worktree path does not exist: $WT_PATH" >&2
+  exit 1
+fi
+
+# Verify git worktree / repo and locate its per-worktree git dir
+GIT_DIR_RAW="$(git -C "$WT_PATH" rev-parse --git-dir)"
+GIT_DIR="$(python3 -c 'import pathlib, sys; p = pathlib.Path(sys.argv[2]); print((pathlib.Path(sys.argv[1]) / p).resolve() if not p.is_absolute() else p.resolve())' "$WT_PATH" "$GIT_DIR_RAW")"
+BENCH_RECORD="$GIT_DIR/pilot-bench"
+
+# Detect Frappe app name from pyproject.toml or hooks.py
+APP_NAME="$(python3 - "$WT_PATH" <<'PY'
+import pathlib, sys, tomllib
+root = pathlib.Path(sys.argv[1])
+pyproject = root / "pyproject.toml"
+name = ""
+if pyproject.is_file():
+    data = tomllib.loads(pyproject.read_text())
+    raw = data.get("project", {}).get("name", "")
+    if raw:
+        name = str(raw).replace("-", "_")
+if not name:
+    hooks = [p.parent.name for p in root.glob("*/hooks.py")]
+    if len(hooks) == 1:
+        name = hooks[0]
+if not name or not (root / name / "hooks.py").is_file():
+    sys.exit(f"Could not detect Frappe app in {root}")
+print(name)
+PY
+)"
+
+PILOT_BENCHES="$HOME/pilot/benches"
+SOURCE_BENCH_DIR="$PILOT_BENCHES/$SOURCE_BENCH"
+if [[ ! -f "$SOURCE_BENCH_DIR/bench.toml" ]]; then
+  echo "Source bench '$SOURCE_BENCH' not found at $SOURCE_BENCH_DIR" >&2
+  exit 1
+fi
+
+# Safety guard: if invoked inside an existing Pilot bench checkout (e.g., local thread on buzz_pilot),
+# do not clone or rebind — it already belongs to its parent bench.
+if [[ "$WT_PATH" == "$PILOT_BENCHES/"* ]]; then
+  echo "[pilot-worktree-setup] '$WT_PATH' is already inside $PILOT_BENCHES — skipping worktree clone."
+  exit 0
+fi
+
+# Idempotency check: already linked to an existing bench?
+if [[ -f "$BENCH_RECORD" ]]; then
+  EXISTING_BENCH="$(tr -d '[:space:]' < "$BENCH_RECORD")"
+  if [[ -n "$EXISTING_BENCH" && -f "$PILOT_BENCHES/$EXISTING_BENCH/bench.toml" ]]; then
+    HTTP_PORT="$(python3 - "$PILOT_BENCHES/$EXISTING_BENCH/bench.toml" <<'PY'
+import pathlib, sys, tomllib
+print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text())["bench"]["http_port"])
+PY
+)"
+    echo "[pilot-worktree-setup] Already bound to bench '$EXISTING_BENCH' (http://${EXISTING_BENCH}.localhost:${HTTP_PORT})"
+    exit 0
+  fi
+fi
+
+# Derive a safe, unique Pilot bench name
+if [[ -z "$CLONE_NAME" ]]; then
+  RAW_SLUG="$(basename "$WT_PATH")"
+  CLONE_NAME="$(python3 - "$RAW_SLUG" "$PILOT_BENCHES" <<'PY'
+import pathlib, re, sys
+slug = re.sub(r"[^a-z0-9]+", "-", sys.argv[1].lower()).strip("-") or "app"
+base = f"wt-{slug}"[:24].rstrip("-")
+benches = pathlib.Path(sys.argv[2])
+name = base
+i = 2
+while (benches / name).exists():
+    suffix = f"-{i}"
+    name = f"{base[:28 - len(suffix)].rstrip('-')}{suffix}"
+    i += 1
+print(name)
+PY
+)"
+fi
+
+CLONE_DIR="$PILOT_BENCHES/$CLONE_NAME"
+SITE_NAME="${CLONE_NAME}.localhost"
+
+case "$CLONE_NAME" in
+  buzz_pilot|buzz_golden)
+    echo "[pilot-worktree-setup] Refusing to use protected bench name '$CLONE_NAME'." >&2
+    exit 1
+    ;;
+esac
+
+# Rollback trap: if setup fails or is interrupted mid-way, tear down the partial bench & DB
+# so failed runs never leak storage or orphaned MariaDB databases.
+CREATED_CLONE=0
+ROLLBACK_DONE=0
+rollback_on_failure() {
+  local rc=$?
+  trap - ERR INT TERM
+  if [[ "$CREATED_CLONE" -eq 1 && "$ROLLBACK_DONE" -eq 0 ]]; then
+    ROLLBACK_DONE=1
+    echo "" >&2
+    echo "[pilot-worktree-setup] Setup failed (exit $rc) — rolling back partial clone '$CLONE_NAME'..." >&2
+    pilot-worktree-teardown --bench "$CLONE_NAME" --no-prune >&2 || true
+    rm -f "$BENCH_RECORD" || true
+  fi
+  exit "$rc"
+}
+trap rollback_on_failure ERR INT TERM
+
+echo "[pilot-worktree-setup] Worktree : $WT_PATH"
+echo "[pilot-worktree-setup] App      : $APP_NAME"
+echo "[pilot-worktree-setup] Bench    : $CLONE_NAME (from $SOURCE_BENCH)"
+echo "[pilot-worktree-setup] Site     : $SITE_NAME (from $SOURCE_SITE)"
+
+# 1. Pure APFS CoW bench clone from golden baseline
+CREATED_CLONE=1
+T0="$(now_ms)"
+pilot -y -b "$SOURCE_BENCH" clone-bench "$CLONE_NAME" --branch current >/dev/null
+log_step "1. clone-bench (CoW)" "$T0"
+
+# 2. Enforce low-RAM bench config
+T0="$(now_ms)"
+pilot -b "$CLONE_NAME" set-bench-config watch_apps_js false >/dev/null
+pilot -b "$CLONE_NAME" processes disable frappe-flow_server >/dev/null 2>&1 || true
+log_step "2. bench config (low RAM)" "$T0"
+
+# 3. Transfer gitignored CoW node_modules & built artifacts into worktree, symlink apps/<app>, update bench.toml
+T0="$(now_ms)"
+CLONED_APP_DIR="$CLONE_DIR/apps/$APP_NAME"
+
+move_if_missing() {
+  local src="$1"
+  local dst="$2"
+  if [[ -e "$src" && ! -e "$dst" ]]; then
+    mkdir -p "$(dirname "$dst")"
+    mv "$src" "$dst"
+  fi
+}
+
+move_if_missing "$CLONED_APP_DIR/node_modules" "$WT_PATH/node_modules"
+move_if_missing "$CLONED_APP_DIR/dashboard/node_modules" "$WT_PATH/dashboard/node_modules"
+move_if_missing "$CLONED_APP_DIR/$APP_NAME/public/dashboard" "$WT_PATH/$APP_NAME/public/dashboard"
+move_if_missing "$CLONED_APP_DIR/$APP_NAME/public/islands" "$WT_PATH/$APP_NAME/public/islands"
+move_if_missing "$CLONED_APP_DIR/$APP_NAME/www/dashboard.html" "$WT_PATH/$APP_NAME/www/dashboard.html"
+
+# Re-point @framework/ui symlink so it resolves from both the external worktree and bench symlink
+fix_framework_ui_link() {
+  if [[ -d "$WT_PATH/dashboard/node_modules/@framework" && -d "$CLONE_DIR/apps/frappe/ui" ]]; then
+    rm -rf "$WT_PATH/dashboard/node_modules/@framework/ui"
+    ln -s "$CLONE_DIR/apps/frappe/ui" "$WT_PATH/dashboard/node_modules/@framework/ui"
+  fi
+}
+fix_framework_ui_link
+
+# Preserve APFS CoW node_modules: drop stale .pilot-install-key (which hashes node/yarn binary paths)
+# and update .yarn-integrity mtime so Pilot skips redundant yarn install when lockfiles match golden.
+for mod_dir in "$WT_PATH/node_modules" "$WT_PATH/dashboard/node_modules"; do
+  rm -f "$mod_dir/.pilot-install-key"
+  [[ -f "$mod_dir/.yarn-integrity" ]] && touch "$mod_dir/.yarn-integrity"
+done
+
+# Replace cloned app directory with symlink to the external worktree
+rm -rf "$CLONED_APP_DIR"
+ln -s "$WT_PATH" "$CLONED_APP_DIR"
+
+# Update bench.toml so Pilot natively recognizes the linked worktree
+python3 - "$CLONE_DIR/bench.toml" "$APP_NAME" "$WT_PATH" <<'PY'
+import pathlib, re, sys
+toml_path = pathlib.Path(sys.argv[1])
+app_name = sys.argv[2]
+wt_path = sys.argv[3]
+text = toml_path.read_text()
+
+# Replace the [[apps]] table block matching name = "<app_name>"
+pattern = re.compile(
+    r'(\[\[apps\]\]\n(?:[^\[]*?))(?=\n\[\[|\n\[|\Z)',
+    re.MULTILINE,
+)
+replaced = False
+def repl(match):
+    global replaced
+    block = match.group(1)
+    if re.search(rf'^name\s*=\s*"{re.escape(app_name)}"\s*$', block, re.MULTILINE):
+        replaced = True
+        return f'[[apps]]\nname = "{app_name}"\npath = "{wt_path}"\n'
+    return block
+
+new_text = pattern.sub(repl, text)
+if not replaced:
+    sys.exit(f"Could not find [[apps]] entry for '{app_name}' in {toml_path}")
+toml_path.write_text(new_text)
+PY
+
+# Record bench binding inside per-worktree .git dir (keeps worktree clean)
+printf '%s\n' "$CLONE_NAME" > "$BENCH_RECORD"
+log_step "3. bind worktree + CoW deps" "$T0"
+
+# 4. Conditional dependency sync & asset build (only if changed vs buzz_golden)
+T0="$(now_ms)"
+GOLDEN_APP_DIR="$SOURCE_BENCH_DIR/apps/$APP_NAME"
+GOLDEN_HEAD="$(git -C "$GOLDEN_APP_DIR" rev-parse HEAD 2>/dev/null || echo "")"
+
+has_diff_in() {
+  if [[ -z "$GOLDEN_HEAD" ]]; then
+    return 0
+  fi
+  if ! git -C "$WT_PATH" cat-file -e "${GOLDEN_HEAD}^{commit}" 2>/dev/null; then
+    return 0
+  fi
+  # Check committed diff vs golden AND any uncommitted worktree changes
+  if ! git -C "$WT_PATH" diff --quiet "$GOLDEN_HEAD" -- "$@"; then
+    return 0
+  fi
+  return 1
+}
+
+if has_diff_in pyproject.toml; then
+  echo "[pilot-worktree-setup]   pyproject.toml changed -> updating editable install"
+  uv pip install --python "$CLONE_DIR/env/bin/python" --no-build-isolation -e "$CLONED_APP_DIR" >/dev/null
+fi
+
+# Ensure frappe_factory_bot is present for buzz Python tests
+if ! "$CLONE_DIR/env/bin/python" -c "import frappe_factory_bot" 2>/dev/null; then
+  echo "[pilot-worktree-setup]   installing frappe_factory_bot"
+  uv pip install --python "$CLONE_DIR/env/bin/python" "frappe-factory-bot @ git+https://github.com/harshtandiya/frappe_factory_bot.git" >/dev/null
+fi
+
+if has_diff_in package.json yarn.lock; then
+  echo "[pilot-worktree-setup]   root JS lockfile changed -> yarn install"
+  (cd "$WT_PATH" && yarn install --frozen-lockfile >/dev/null)
+fi
+
+if [[ -f "$WT_PATH/dashboard/package.json" ]] && has_diff_in dashboard/package.json dashboard/yarn.lock; then
+  echo "[pilot-worktree-setup]   dashboard lockfile changed -> yarn install"
+  (cd "$WT_PATH/dashboard" && yarn install --frozen-lockfile >/dev/null)
+fi
+
+# Ensure yarn integrity matches current lockfiles (0.2s no-op when golden matches)
+# so Frappe's esbuild step doesn't trigger a postinstall that overwrites @framework/ui.
+if [[ -f "$WT_PATH/package.json" ]]; then
+  (cd "$WT_PATH" && yarn install --frozen-lockfile >/dev/null)
+  fix_framework_ui_link
+  for mod_dir in "$WT_PATH/node_modules" "$WT_PATH/dashboard/node_modules"; do
+    rm -f "$mod_dir/.pilot-install-key"
+    [[ -f "$mod_dir/.yarn-integrity" ]] && touch "$mod_dir/.yarn-integrity"
+  done
+fi
+log_step "4. conditional dep sync" "$T0"
+
+if [[ "$SKIP_BUILD" -eq 0 ]]; then
+  if [[ "$FORCE_BUILD" -eq 1 ]] || [[ ! -d "$WT_PATH/$APP_NAME/public/dashboard" ]] || has_diff_in dashboard/ "$APP_NAME/public/" package.json; then
+    T0="$(now_ms)"
+    (cd "$WT_PATH" && pilot build --app "$APP_NAME" >/dev/null)
+    log_step "5. pilot build --app $APP_NAME" "$T0"
+  else
+    printf '[pilot-worktree-setup] %-34s %s\n' "5. pilot build --app $APP_NAME" "skipped (no frontend diff)"
+  fi
+fi
+
+# 6. Clone site + set default_site, allow_tests, developer_mode
+T0="$(now_ms)"
+pilot -y -b "$SOURCE_BENCH" clone-site "$SOURCE_SITE" "$SITE_NAME" --target-bench "$CLONE_NAME" --admin-password admin >/dev/null
+
+python3 - "$CLONE_DIR/sites/$SITE_NAME/site_config.json" "$CLONE_DIR/sites/common_site_config.json" "$SITE_NAME" <<'PY'
+import json, pathlib, sys
+
+site_cfg_path = pathlib.Path(sys.argv[1])
+common_cfg_path = pathlib.Path(sys.argv[2])
+site_name = sys.argv[3]
+
+site_cfg = json.loads(site_cfg_path.read_text())
+site_cfg["allow_tests"] = 1
+site_cfg["developer_mode"] = 1
+site_cfg_path.write_text(json.dumps(site_cfg, indent=2) + "\n")
+
+common_cfg = json.loads(common_cfg_path.read_text()) if common_cfg_path.exists() else {}
+common_cfg["default_site"] = site_name
+common_cfg_path.write_text(json.dumps(common_cfg, indent=2) + "\n")
+PY
+log_step "6. clone-site + config" "$T0"
+
+HTTP_PORT="$(python3 - "$CLONE_DIR/bench.toml" <<'PY'
+import pathlib, sys, tomllib
+print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text())["bench"]["http_port"])
+PY
+)"
+REDIS_CACHE_PORT="$(python3 - "$CLONE_DIR/bench.toml" <<'PY'
+import pathlib, sys, tomllib
+print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text())["redis"]["cache_port"])
+PY
+)"
+
+# 7. Start bench & migrate
+if [[ "$START_BENCH" -eq 1 ]]; then
+  T0="$(now_ms)"
+  mkdir -p "$CLONE_DIR/logs"
+  # Spawn in a new session with closed FDs so hook runners (T3 Code / Claude Code) don't block on open pipes
+  python3 - "$CLONE_NAME" "$CLONE_DIR/logs/pilot-start.log" <<'PY'
+import subprocess, sys
+clone_name, log_path = sys.argv[1], sys.argv[2]
+with open(log_path, "ab") as log_file:
+    subprocess.Popen(
+        ["pilot", "-b", clone_name, "start"],
+        stdin=subprocess.DEVNULL,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+        start_new_session=True,
+        close_fds=True,
+    )
+PY
+  # Wait for Redis cache port + HTTP port to accept connections
+  python3 - "$REDIS_CACHE_PORT" "$HTTP_PORT" <<'PY'
+import socket, sys, time
+ports = [int(sys.argv[1]), int(sys.argv[2])]
+deadline = time.monotonic() + 30
+while time.monotonic() < deadline:
+    ok = True
+    for p in ports:
+        try:
+            with socket.create_connection(("127.0.0.1", p), timeout=0.5):
+                pass
+        except OSError:
+            ok = False
+            break
+    if ok:
+        sys.exit(0)
+    time.sleep(0.25)
+sys.exit(f"Timed out waiting for bench ports {ports}")
+PY
+  log_step "7. start bench (ready)" "$T0"
+
+  T0="$(now_ms)"
+  (cd "$WT_PATH" && pilot --site "$SITE_NAME" migrate >/dev/null)
+  log_step "8. migrate site" "$T0"
+fi
+
+# Disarm rollback trap — setup succeeded
+CREATED_CLONE=0
+trap - ERR INT TERM
+
+log_step "TOTAL SETUP" "$TOTAL_START"
+echo ""
+echo "Ready!"
+echo "  Bench    : $CLONE_NAME"
+echo "  Worktree : $WT_PATH"
+echo "  Site URL : http://${SITE_NAME}:${HTTP_PORT}"
+echo "  Auto-ctx : pilot commands inside $WT_PATH target '$CLONE_NAME' automatically (no -b needed)"

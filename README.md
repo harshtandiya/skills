@@ -30,7 +30,7 @@ Plugin skills are namespaced, for example `/frappe:pilot-clone`. Claude also loa
 
 ### frappe
 
-- **[pilot-clone](frappe/skills/pilot-clone/SKILL.md)**: Creates an isolated copy of a multi-app Frappe bench in about 40 seconds with Pilot. The copy has its own database, Redis, ports and Git checkouts. You can review a PR, fix CI, or run Python tests, Playwright E2E or Vite HMR without touching your main bench. The skill also tears the copy down safely, and it stops if any work is not yet pushed. Requires macOS (APFS copy-on-write) and Node 24.
+- **[pilot-clone](frappe/skills/pilot-clone/SKILL.md)**: Creates an isolated copy of a multi-app Frappe bench in about 40 seconds with Pilot. The copy has its own database, Redis, ports and Git checkouts. You can review a PR, fix CI, or run Python tests, Playwright E2E or Vite HMR without touching your main bench. The skill also tears the copy down safely, and it stops if any work is not yet pushed. Its `scripts/` folder keeps the golden bench fresh and shallow (`pilot-golden-refresh`), drops clones whose PRs are merged (`pilot-clone-prune`), and binds git worktrees to their own bench (`pilot-worktree-*`). Requires macOS (APFS copy-on-write) and Node 24.
 
 ## Layout
 

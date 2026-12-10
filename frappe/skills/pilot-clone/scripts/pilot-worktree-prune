@@ -1,0 +1,89 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# pilot-worktree-prune
+# Scan ~/pilot/benches/wt-*/bench.toml for orphaned worktree benches whose linked worktree
+# directory no longer exists on disk, and cleanly stop + drop their sites and benches.
+
+NODE_BIN="$(ls -d "$HOME"/.nvm/versions/node/v24.* | sort -V | tail -1)/bin"
+export PATH="$NODE_BIN:$HOME/pilot/bin:$HOME/.local/bin:$PATH"
+
+DRY_RUN=0
+QUIET=0
+
+usage() {
+  cat <<'EOF'
+Usage: pilot-worktree-prune [options]
+
+Options:
+  --dry-run   List orphaned wt-* benches without deleting them
+  --quiet     Suppress output when no orphans are found
+  -h, --help  Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1; shift ;;
+    --quiet) QUIET=1; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+PILOT_BENCHES="$HOME/pilot/benches"
+if [[ ! -d "$PILOT_BENCHES" ]]; then
+  exit 0
+fi
+
+ORPHANS="$(python3 - "$PILOT_BENCHES" <<'PY'
+import pathlib, sys, tomllib
+
+benches_dir = pathlib.Path(sys.argv[1])
+protected = {"buzz_pilot", "buzz_golden"}
+
+for bench_dir in sorted(benches_dir.glob("wt-*")):
+    if not bench_dir.is_dir() or bench_dir.name in protected:
+        continue
+    toml_path = bench_dir / "bench.toml"
+    if not toml_path.is_file():
+        # Broken partial bench directory with no bench.toml
+        print(f"{bench_dir.name}\t<missing bench.toml>")
+        continue
+    try:
+        data = tomllib.loads(toml_path.read_text())
+    except Exception:
+        continue
+    linked_paths = [pathlib.Path(a["path"]) for a in data.get("apps", []) if a.get("path")]
+    if not linked_paths:
+        continue
+    missing = [str(p) for p in linked_paths if not p.exists()]
+    if missing:
+        print(f"{bench_dir.name}\t{missing[0]}")
+PY
+)"
+
+if [[ -z "$ORPHANS" ]]; then
+  if [[ "$QUIET" -eq 0 ]]; then
+    echo "[pilot-worktree-prune] No orphaned wt-* benches found."
+  fi
+  exit 0
+fi
+
+COUNT=0
+while IFS=$'\t' read -r bench_name missing_path; do
+  [[ -n "$bench_name" ]] || continue
+  COUNT=$((COUNT + 1))
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[pilot-worktree-prune] [dry-run] Would prune '$bench_name' (missing worktree: $missing_path)"
+  else
+    echo "[pilot-worktree-prune] Pruning orphaned bench '$bench_name' (missing worktree: $missing_path)"
+    pilot-worktree-teardown --bench "$bench_name" --no-prune
+  fi
+done <<< "$ORPHANS"
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[pilot-worktree-prune] [dry-run] Found $COUNT orphaned bench(es)."
+else
+  echo "[pilot-worktree-prune] Pruned $COUNT orphaned bench(es)."
+fi

@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# pilot-worktree-teardown
+# Safely stop and remove the Pilot bench clone bound to a git worktree.
+# Designed for T3 Code (runOnSettle) and Claude Code (WorktreeRemove) hooks, or direct CLI use.
+
+NODE_BIN="$(ls -d "$HOME"/.nvm/versions/node/v24.* | sort -V | tail -1)/bin"
+export PATH="$NODE_BIN:$HOME/pilot/bin:$HOME/.local/bin:$PATH"
+
+WT_PATH=""
+CLONE_NAME=""
+RUN_PRUNE=1
+
+usage() {
+  cat <<'EOF'
+Usage: pilot-worktree-teardown [options]
+
+Options:
+  --worktree <path>   Path to app git worktree (default: current directory)
+  --bench <name>      Explicit Pilot bench name (default: read from git dir pilot-bench)
+  --no-prune          Do not sweep other orphaned wt-* benches after teardown
+  -h, --help          Show this help
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --worktree) WT_PATH="$2"; shift 2 ;;
+    --bench) CLONE_NAME="$2"; shift 2 ;;
+    --no-prune) RUN_PRUNE=0; shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+now_ms() {
+  python3 -c 'import time; print(int(time.monotonic() * 1000))'
+}
+
+TOTAL_START="$(now_ms)"
+
+if [[ -z "$WT_PATH" ]]; then
+  WT_PATH="$(pwd)"
+fi
+
+BENCH_RECORD=""
+if [[ -d "$WT_PATH" ]] && git -C "$WT_PATH" rev-parse --git-dir >/dev/null 2>&1; then
+  WT_PATH="$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' "$WT_PATH")"
+  GIT_DIR_RAW="$(git -C "$WT_PATH" rev-parse --git-dir)"
+  GIT_DIR="$(python3 -c 'import pathlib, sys; p = pathlib.Path(sys.argv[2]); print((pathlib.Path(sys.argv[1]) / p).resolve() if not p.is_absolute() else p.resolve())' "$WT_PATH" "$GIT_DIR_RAW")"
+  BENCH_RECORD="$GIT_DIR/pilot-bench"
+  if [[ -z "$CLONE_NAME" && -f "$BENCH_RECORD" ]]; then
+    CLONE_NAME="$(tr -d '[:space:]' < "$BENCH_RECORD")"
+  fi
+fi
+
+if [[ -z "$CLONE_NAME" ]]; then
+  echo "[pilot-worktree-teardown] No linked Pilot bench found for $WT_PATH — nothing to tear down."
+  if [[ "$RUN_PRUNE" -eq 1 ]] && command -v pilot-worktree-prune >/dev/null 2>&1; then
+    pilot-worktree-prune --quiet || true
+  fi
+  exit 0
+fi
+
+# Hard safety guard: never touch primary or golden benches
+case "$CLONE_NAME" in
+  buzz_pilot|buzz_golden)
+    echo "[pilot-worktree-teardown] Refusing to tear down protected bench '$CLONE_NAME'." >&2
+    exit 1
+    ;;
+esac
+
+CLONE_DIR="$HOME/pilot/benches/$CLONE_NAME"
+
+if [[ -d "$CLONE_DIR" ]]; then
+  echo "[pilot-worktree-teardown] Stopping bench '$CLONE_NAME'..."
+  pilot -b "$CLONE_NAME" stop >/dev/null 2>&1 || true
+  # Also terminate any detached bench-scoped children (e.g. lazily spawned `flow serve`)
+  pkill -f "/pilot/benches/${CLONE_NAME}/" 2>/dev/null || true
+
+  # Drop all sites on this cloned bench (--no-backup)
+  if [[ -d "$CLONE_DIR/sites" ]]; then
+    for site_cfg in "$CLONE_DIR"/sites/*/site_config.json; do
+      [[ -f "$site_cfg" ]] || continue
+      site_name="$(basename "$(dirname "$site_cfg")")"
+      echo "[pilot-worktree-teardown] Dropping site '$site_name'..."
+      pilot -y -b "$CLONE_NAME" drop-site "$site_name" --no-backup >/dev/null || true
+    done
+  fi
+
+  # Belt-and-suspenders: explicitly unlink any symlinked apps before bench drop
+  if [[ -d "$CLONE_DIR/apps" ]]; then
+    for entry in "$CLONE_DIR"/apps/*; do
+      if [[ -L "$entry" ]]; then
+        rm -f "$entry"
+      fi
+    done
+  fi
+
+  if [[ -f "$CLONE_DIR/bench.toml" ]]; then
+    echo "[pilot-worktree-teardown] Dropping bench '$CLONE_NAME'..."
+    pilot -y -b "$CLONE_NAME" drop >/dev/null
+  elif [[ "$CLONE_NAME" == wt-* ]]; then
+    echo "[pilot-worktree-teardown] Removing incomplete bench directory '$CLONE_DIR'..."
+    rm -rf "$CLONE_DIR"
+  fi
+else
+  echo "[pilot-worktree-teardown] Bench directory '$CLONE_DIR' already absent."
+fi
+
+if [[ -n "$BENCH_RECORD" && -f "$BENCH_RECORD" ]]; then
+  rm -f "$BENCH_RECORD"
+fi
+
+if [[ "$RUN_PRUNE" -eq 1 ]] && command -v pilot-worktree-prune >/dev/null 2>&1; then
+  pilot-worktree-prune --quiet || true
+fi
+
+TOTAL_END="$(now_ms)"
+ELAPSED="$(python3 -c "print(f'{($TOTAL_END - $TOTAL_START) / 1000:.2f}s')")"
+echo "[pilot-worktree-teardown] Cleaned up '$CLONE_NAME' in $ELAPSED."
